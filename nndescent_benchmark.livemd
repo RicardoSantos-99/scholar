@@ -1,0 +1,197 @@
+# NNDescent benchmark
+
+Compares `Scholar.Neighbors.NNDescent.fit` from `main` with the vectorized implementation from [elixir-nx/scholar#387](https://github.com/elixir-nx/scholar/pull/387). Both versions are pinned to commits, so the results do not change after the PR is merged. With the default parameters the notebook takes about two minutes on CPU.
+
+```elixir
+Mix.install(
+  [
+    {:scholar, github: "RicardoSantos-99/scholar", ref: "aba69681ecca23533019194f40ec0af553c2cbe5"},
+    {:exla, "~> 1.0"},
+    {:req, "~> 0.5"},
+    {:kino_vega_lite, "~> 0.1"}
+  ],
+  config: [nx: [default_backend: EXLA.Backend, default_defn_options: [compiler: EXLA]]],
+  # NNDescent is compiled at runtime below and derives Nx.Container
+  consolidate_protocols: false
+)
+
+alias Scholar.Neighbors.NNDescent, as: VectorizedNNDescent
+alias VegaLite, as: Vl
+```
+
+## Implementations
+
+* `NNDescent` is the implementation on `main` at commit `7012cbb`, downloaded from GitHub and compiled here under that name.
+* `VectorizedNNDescent` is the implementation from the PR at commit `aba6968`, installed above.
+
+```elixir
+url =
+  "https://raw.githubusercontent.com/elixir-nx/scholar/7012cbb1d869eca9a9f5e67da2e46ad388d9d821/lib/scholar/neighbors/nn_descent.ex"
+
+Req.get!(url).body
+|> String.replace("Scholar.Neighbors.NNDescent", "NNDescent")
+|> Code.compile_string()
+|> Enum.map(&elem(&1, 0))
+```
+
+## Parameters
+
+The data has 20 Gaussian clusters with 16 features in f32, and each point gets 15 neighbors. Recall is the fraction of the 15 exact neighbors that were found, where the exact neighbors are computed from all pairwise distances.
+
+Each implementation runs twice for every `n`, and the reported time is the second call, since the first one includes compilation.
+
+`NNDescent` runs on its own, shorter list of `n` to keep the total runtime around two minutes. With `tree_init?: true` its runtime grows considerably, so in that case use `ns_nndescent = [250, 500]`.
+
+```elixir
+tree_init? = false
+ns_nndescent = [250, 500, 1000, 2000]
+ns_vectorized = [250, 500, 1000, 2000, 5000, 10000]
+k = 15
+d = 16
+```
+
+## Run
+
+```elixir
+make_data = fn n ->
+  key = Nx.Random.key(42)
+  {centers, key} = Nx.Random.normal(key, 0.0, 5.0, shape: {20, d})
+  {labels, key} = Nx.Random.randint(key, 0, 20, shape: {n})
+  {noise, _} = Nx.Random.normal(key, 0.0, 1.0, shape: {n, d})
+  Nx.add(Nx.take(centers, labels), noise) |> Nx.as_type(:f32)
+end
+
+# exact neighbors in blocks of rows, so the n x n distance matrix is never built at once
+exact_neighbors = fn x ->
+  n = Nx.axis_size(x, 0)
+
+  0..(n - 1)//1000
+  |> Enum.flat_map(fn start ->
+    rows = Nx.slice_along_axis(x, start, min(1000, n - start), axis: 0)
+
+    Scholar.Metrics.Distance.pairwise_squared_euclidean(rows, x)
+    |> Nx.negate()
+    |> Nx.top_k(k: k)
+    |> elem(1)
+    |> Nx.to_list()
+  end)
+end
+
+recall = fn indices, exact ->
+  hits =
+    Enum.zip_with(Nx.to_list(indices), exact, fn a, b ->
+      MapSet.size(MapSet.intersection(MapSet.new(a), MapSet.new(b)))
+    end)
+
+  Enum.sum(hits) / (length(exact) * k)
+end
+
+run = fn module, label, x, exact ->
+  fit =
+    Nx.Defn.jit(fn x, key ->
+      module.fit(x, num_neighbors: k, tree_init?: tree_init?, key: key).nearest_neighbors
+    end)
+
+  fit.(x, Nx.Random.key(7)) |> Nx.backend_copy()
+  {time, indices} = :timer.tc(fn -> fit.(x, Nx.Random.key(8)) |> Nx.backend_copy() end)
+
+  %{
+    implementation: label,
+    n: Nx.axis_size(x, 0),
+    seconds: time / 1.0e6,
+    recall: recall.(indices, exact)
+  }
+end
+
+results =
+  for n <- Enum.uniq(Enum.sort(ns_nndescent ++ ns_vectorized)),
+      x = make_data.(n),
+      exact = exact_neighbors.(x),
+      {module, label, ns} <- [
+        {NNDescent, "NNDescent", ns_nndescent},
+        {VectorizedNNDescent, "VectorizedNNDescent", ns_vectorized}
+      ],
+      n in ns do
+    run.(module, label, x, exact)
+  end
+
+Kino.DataTable.new(results)
+```
+
+## Fit time
+
+The y axis is on a log scale.
+
+```elixir
+Vl.new(width: 500, height: 300, title: "Fit time (second call)")
+|> Vl.data_from_values(results)
+|> Vl.mark(:line, point: true)
+|> Vl.encode_field(:x, "n", type: :quantitative, title: "n")
+|> Vl.encode_field(:y, "seconds", type: :quantitative, scale: [type: :log], title: "seconds")
+|> Vl.encode_field(:color, "implementation", type: :nominal, title: "implementation")
+|> Vl.encode(:tooltip, [
+  [field: "n"],
+  [field: "implementation"],
+  [field: "seconds", format: ".3f"]
+])
+```
+
+## Recall
+
+```elixir
+Vl.new(width: 500, height: 300, title: "Recall@#{k} against exact neighbors")
+|> Vl.data_from_values(results)
+|> Vl.mark(:line, point: true)
+|> Vl.encode_field(:x, "n", type: :quantitative, title: "n")
+|> Vl.encode_field(:y, "recall", type: :quantitative, scale: [zero: false], title: "recall")
+|> Vl.encode_field(:color, "implementation", type: :nominal, title: "implementation")
+|> Vl.encode(:tooltip, [
+  [field: "n"],
+  [field: "implementation"],
+  [field: "recall", format: ".4f"]
+])
+```
+
+## Summary
+
+```elixir
+format_n = fn n ->
+  n
+  |> Integer.to_string()
+  |> String.reverse()
+  |> String.replace(~r/(\d{3})(?=\d)/, "\\1,")
+  |> String.reverse()
+end
+
+format_seconds = fn
+  nil -> "not measured"
+  s when s >= 10 -> "#{round(s)} s"
+  s when s >= 0.1 -> "#{Float.round(s, 2)} s"
+  s -> "#{Float.round(s, 3)} s"
+end
+
+format_recall = fn
+  nil -> ""
+  r -> "#{Float.round(r, 4)}"
+end
+
+by_n = Enum.group_by(results, & &1.n, &{&1.implementation, &1})
+
+rows =
+  for {n, entries} <- Enum.sort(by_n) do
+    entries = Map.new(entries)
+    nnd = entries["NNDescent"] || %{}
+    vec = entries["VectorizedNNDescent"] || %{}
+
+    "| #{format_n.(n)} | #{format_seconds.(nnd[:seconds])} | #{format_seconds.(vec[:seconds])} " <>
+      "| #{format_recall.(nnd[:recall])} | #{format_recall.(vec[:recall])} |"
+  end
+
+Kino.Markdown.new("""
+With `tree_init?: #{tree_init?}`:
+
+| n | NNDescent | VectorizedNNDescent | recall NNDescent | recall VectorizedNNDescent |
+|---|---|---|---|---|
+#{Enum.join(rows, "\n")}
+""")
+```
