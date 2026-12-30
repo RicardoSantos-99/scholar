@@ -75,7 +75,8 @@ defmodule Scholar.Cluster.HDBSCAN do
       doc: """
       The largest group of points that may be returned as a cluster. A cluster larger than
       this is replaced by its sub-clusters, or becomes noise if it has none. There is no
-      limit by default. Has no effect with `cluster_selection_method: :leaf`.
+      limit by default. Has no effect with `cluster_selection_method: :leaf`, and
+      `:cluster_selection_epsilon` may still select a larger cluster.
       """
     ],
     cluster_selection_method: [
@@ -95,7 +96,8 @@ defmodule Scholar.Cluster.HDBSCAN do
       A distance threshold for the selected clusters. A cluster that split off from its
       parent at a distance below this is merged back into the nearest ancestor that split
       off above it. This avoids many small clusters in dense regions, while clusters that
-      split off above the threshold are selected as usual. `0.0` disables it.
+      split off above the threshold are selected as usual. Merging stops below the root,
+      unless `:allow_single_cluster` is set. `0.0` disables it.
       """
     ],
     allow_single_cluster: [
@@ -105,8 +107,10 @@ defmodule Scholar.Cluster.HDBSCAN do
       Whether the root of the condensed hierarchy, which holds every point, may be selected
       as a cluster. By default it never is. When it is selected it is the only cluster, and a
       point belongs to it only if the point stays in the hierarchy at least until the root
-      dies. The rest are noise. For `:max_cluster_size` the root is measured by the points in
-      its sub-clusters only. Has no effect with `cluster_selection_method: :leaf`.
+      dies, or until `:cluster_selection_epsilon` when that is set. The rest are noise. For
+      `:max_cluster_size` the root is measured by the points in its sub-clusters only. With
+      `cluster_selection_method: :leaf` it only has an effect together with
+      `:cluster_selection_epsilon`.
       """
     ],
     metric: [
@@ -614,9 +618,15 @@ defmodule Scholar.Cluster.HDBSCAN do
     owner = Nx.take(resolved, Nx.max(point_cluster, 0))
     owner = Nx.select(point_cluster >= 0, owner, Nx.s64(-1))
 
-    # Points that left a selected root before it died are noise, otherwise the single
-    # cluster would hold every point.
-    owner = Nx.select(owner == root and point_lambda < death[root], Nx.s64(-1), owner)
+    # Points that left a selected root before it died, or before the epsilon distance when it
+    # is set, are noise, otherwise the single cluster would hold every point.
+    root_threshold =
+      case opts[:cluster_selection_epsilon] do
+        nil -> death[root]
+        epsilon -> 1 / epsilon
+      end
+
+    owner = Nx.select(owner == root and point_lambda < root_threshold, Nx.s64(-1), owner)
 
     # The root takes no birth slot, and when selected it is the only cluster.
     owner_birth = Nx.take(birth_order, Nx.max(owner, 0))
