@@ -88,6 +88,16 @@ defmodule Scholar.Cluster.HDBSCAN do
       clusters.
       """
     ],
+    cluster_selection_epsilon: [
+      type: {:custom, Scholar.Options, :non_negative_number, []},
+      default: 0.0,
+      doc: """
+      A distance threshold for the selected clusters. A cluster that split off from its
+      parent at a distance below this is merged back into the nearest ancestor that split
+      off above it. This avoids many small clusters in dense regions, while clusters that
+      split off above the threshold are selected as usual. `0.0` disables it.
+      """
+    ],
     allow_single_cluster: [
       type: :boolean,
       default: false,
@@ -200,6 +210,8 @@ defmodule Scholar.Cluster.HDBSCAN do
       min_samples: min_samples,
       max_cluster_size: opts[:max_cluster_size] || num_samples,
       cluster_selection_method: opts[:cluster_selection_method],
+      cluster_selection_epsilon:
+        if(opts[:cluster_selection_epsilon] > 0, do: opts[:cluster_selection_epsilon]),
       allow_single_cluster: opts[:allow_single_cluster],
       metric: opts[:metric]
     )
@@ -222,6 +234,7 @@ defmodule Scholar.Cluster.HDBSCAN do
         min_cluster_size: opts[:min_cluster_size],
         max_cluster_size: opts[:max_cluster_size],
         cluster_selection_method: opts[:cluster_selection_method],
+        cluster_selection_epsilon: opts[:cluster_selection_epsilon],
         allow_single_cluster: opts[:allow_single_cluster]
       )
 
@@ -524,39 +537,29 @@ defmodule Scholar.Cluster.HDBSCAN do
 
     # Pass 4, top-down: once a cluster is selected none of its descendants may be, and each
     # cluster resolves to the selected ancestor that will own its points.
-    resolved = Nx.broadcast(Nx.s64(-1), {total})
+    {selected, resolved} = resolve_owners(selected, cluster_parent, root, n)
 
-    resolved =
-      Nx.put_slice(
-        resolved,
-        [root],
-        Nx.reshape(Nx.select(selected[root] == 1, Nx.s64(root), Nx.s64(-1)), {1})
-      )
+    # With `cluster_selection_epsilon`, a selected cluster born below the threshold is replaced
+    # by the nearest ancestor born above it, so ownership is resolved again.
+    {selected, resolved} =
+      case opts[:cluster_selection_epsilon] do
+        nil ->
+          {selected, resolved}
 
-    {selected, resolved, _} =
-      while {selected, resolved, {cluster_parent, step = Nx.u32(0)}}, step < total - n do
-        c = root - 1 - Nx.as_type(step, :s64)
-        parent = cluster_parent[c]
-        parent_owns? = parent >= 0 and resolved[Nx.max(parent, 0)] >= 0
-        keep? = selected[c] == 1 and not parent_owns?
+        epsilon ->
+          selected =
+            epsilon_selection(
+              selected,
+              is_cluster,
+              cluster_parent,
+              cluster_birth,
+              epsilon,
+              root,
+              n,
+              opts[:allow_single_cluster]
+            )
 
-        selected =
-          Nx.indexed_put(
-            selected,
-            Nx.reshape(c, {1, 1}),
-            Nx.reshape(Nx.select(keep?, Nx.u8(1), Nx.u8(0)), {1})
-          )
-
-        owner =
-          Nx.select(
-            keep?,
-            c,
-            Nx.select(parent >= 0, resolved[Nx.max(parent, 0)], Nx.s64(-1))
-          )
-
-        resolved = Nx.indexed_put(resolved, Nx.reshape(c, {1, 1}), Nx.reshape(owner, {1}))
-
-        {selected, resolved, {cluster_parent, step + 1}}
+          resolve_owners(selected, cluster_parent, root, n)
       end
 
     # Pass 5: the lambda at which each cluster dies, which is the largest lambda among the
@@ -641,6 +644,107 @@ defmodule Scholar.Cluster.HDBSCAN do
       )
 
     {labels, probabilities}
+  end
+
+  defnp resolve_owners(selected, cluster_parent, root, n) do
+    {total} = Nx.shape(selected)
+
+    resolved = Nx.broadcast(Nx.s64(-1), {total})
+
+    resolved =
+      Nx.put_slice(
+        resolved,
+        [root],
+        Nx.reshape(Nx.select(selected[root] == 1, Nx.s64(root), Nx.s64(-1)), {1})
+      )
+
+    {selected, resolved, _} =
+      while {selected, resolved, {cluster_parent, step = Nx.u32(0)}}, step < total - n do
+        c = root - 1 - Nx.as_type(step, :s64)
+        parent = cluster_parent[c]
+        parent_owns? = parent >= 0 and resolved[Nx.max(parent, 0)] >= 0
+        keep? = selected[c] == 1 and not parent_owns?
+
+        selected =
+          Nx.indexed_put(
+            selected,
+            Nx.reshape(c, {1, 1}),
+            Nx.reshape(Nx.select(keep?, Nx.u8(1), Nx.u8(0)), {1})
+          )
+
+        owner =
+          Nx.select(
+            keep?,
+            c,
+            Nx.select(parent >= 0, resolved[Nx.max(parent, 0)], Nx.s64(-1))
+          )
+
+        resolved = Nx.indexed_put(resolved, Nx.reshape(c, {1, 1}), Nx.reshape(owner, {1}))
+
+        {selected, resolved, {cluster_parent, step + 1}}
+      end
+
+    {selected, resolved}
+  end
+
+  # Moves each selected cluster born below `epsilon` up to the nearest ancestor born above it.
+  # Walking up stops below the root, unless `allow_single_cluster` lets the root be selected.
+  # Ancestors have larger ids, so a descending pass resolves every cluster's target from its
+  # parent's.
+  defnp epsilon_selection(
+          selected,
+          is_cluster,
+          cluster_parent,
+          cluster_birth,
+          epsilon,
+          root,
+          n,
+          allow_single_cluster
+        ) do
+    {total} = Nx.shape(selected)
+    birth_distance = lambda_to_distance(cluster_birth)
+
+    {target, _} =
+      while {target = Nx.iota({total}, type: :s64),
+             {cluster_parent, birth_distance, step = Nx.u32(0)}},
+            step < total - n do
+        c = root - 1 - Nx.as_type(step, :s64)
+        parent = cluster_parent[c]
+        safe_parent = Nx.max(parent, 0)
+
+        up =
+          Nx.select(
+            parent == root,
+            if(allow_single_cluster, do: root, else: c),
+            Nx.select(birth_distance[safe_parent] > epsilon, parent, target[safe_parent])
+          )
+
+        target =
+          Nx.indexed_put(
+            target,
+            Nx.reshape(c, {1, 1}),
+            Nx.reshape(Nx.select(parent >= 0, up, c), {1})
+          )
+
+        {target, {cluster_parent, birth_distance, step + 1}}
+      end
+
+    moves? = selected == 1 and is_cluster == 1 and birth_distance < epsilon
+    destination = Nx.select(moves?, target, Nx.iota({total}, type: :s64))
+
+    Nx.indexed_add(
+      Nx.broadcast(Nx.u8(0), {total}),
+      Nx.new_axis(destination, -1),
+      selected
+    )
+    |> Nx.min(1)
+  end
+
+  # Lambda is the inverse of the merge distance. A lambda of 0 marks no split at all, and is
+  # mapped to an infinite distance without dividing by zero.
+  defnp lambda_to_distance(lambda) do
+    safe_lambda = Nx.select(lambda > 0, lambda, 1)
+    Nx.select(lambda > 0, 1 / safe_lambda, Nx.Constants.infinity(Nx.type(lambda)))
   end
 
   # Number of original points under `node`: 1 for a leaf, else the size recorded for the
