@@ -677,6 +677,178 @@ defmodule Scholar.Cluster.HDBSCANTest do
     end
   end
 
+  describe "cluster_selection_epsilon" do
+    # Reference: sklearn.cluster.HDBSCAN(min_cluster_size=2, min_samples=2,
+    # cluster_selection_epsilon=0.8).fit(x). Without the option the third blob is split in two.
+    test "merges clusters that split off below the threshold" do
+      model =
+        HDBSCAN.fit(blobs(), min_cluster_size: 2, min_samples: 2, cluster_selection_epsilon: 0.8)
+
+      assert groups(model.labels) == [
+               [0, 1, 2, 3, 4, 5],
+               [6, 7, 8, 9, 10, 11],
+               [12, 13, 14, 15, 16, 17]
+             ]
+
+      assert_all_close(
+        model.probabilities,
+        Nx.tensor(
+          [
+            0.3256787663698146,
+            1.0,
+            0.44674525024447354,
+            0.3496548428930189,
+            1.0,
+            0.3255426035527499
+          ] ++ List.duplicate(1.0, 12)
+        )
+      )
+    end
+
+    # Reference: sklearn.cluster.HDBSCAN(min_cluster_size=2, min_samples=2,
+    # cluster_selection_method="leaf", cluster_selection_epsilon=0.8).fit(x). The leaves of
+    # the third blob split off below the threshold and those of the second one above it.
+    test "applies to :leaf" do
+      model =
+        HDBSCAN.fit(blobs(),
+          min_cluster_size: 2,
+          min_samples: 2,
+          cluster_selection_method: :leaf,
+          cluster_selection_epsilon: 0.8
+        )
+
+      assert groups(model.labels) == [
+               [0, 1, 2, 3, 4, 5],
+               [6, 7, 8, 11],
+               [9, 10],
+               [12, 13, 14, 15, 16, 17]
+             ]
+
+      assert_all_close(
+        model.probabilities,
+        Nx.tensor([
+          0.3256787663698146,
+          1.0,
+          0.44674525024447354,
+          0.3496548428930189,
+          1.0,
+          0.3255426035527499,
+          1.0,
+          0.5345888959743069,
+          1.0,
+          1.0,
+          1.0,
+          0.6543599300783265,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ])
+      )
+    end
+
+    test "a threshold below every split changes nothing" do
+      opts = [min_cluster_size: 2, min_samples: 2]
+
+      assert HDBSCAN.fit(blobs(), Keyword.put(opts, :cluster_selection_epsilon, 0.5)) ==
+               HDBSCAN.fit(blobs(), opts)
+    end
+
+    test "is 0.0 by default" do
+      opts = [min_cluster_size: 2, min_samples: 2]
+
+      assert HDBSCAN.fit(blobs(), Keyword.put(opts, :cluster_selection_epsilon, 0.0)) ==
+               HDBSCAN.fit(blobs(), opts)
+    end
+
+    test "accepts an integer" do
+      opts = [min_cluster_size: 2, min_samples: 2]
+
+      assert HDBSCAN.fit(blobs(), Keyword.put(opts, :cluster_selection_epsilon, 1)) ==
+               HDBSCAN.fit(blobs(), Keyword.put(opts, :cluster_selection_epsilon, 1.0))
+    end
+
+    # Reference: sklearn.cluster.HDBSCAN(min_cluster_size=2, min_samples=2,
+    # cluster_selection_epsilon=5.0).fit(x). Both clusters split off from the root below the
+    # threshold, but neither is merged into it.
+    test "merging stops below the root" do
+      model =
+        HDBSCAN.fit(line(), min_cluster_size: 2, min_samples: 2, cluster_selection_epsilon: 5.0)
+
+      assert groups(model.labels) == [[1, 2], [3, 4, 5, 6, 7]]
+
+      assert_all_close(
+        model.probabilities,
+        Nx.tensor([0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], type: :f64)
+      )
+    end
+
+    # Reference: sklearn.cluster.HDBSCAN(min_cluster_size=2, min_samples=2,
+    # max_cluster_size=4, cluster_selection_epsilon=0.8).fit(x)
+    test "may select a cluster larger than max_cluster_size" do
+      model =
+        HDBSCAN.fit(blobs(),
+          min_cluster_size: 2,
+          min_samples: 2,
+          max_cluster_size: 4,
+          cluster_selection_epsilon: 0.8
+        )
+
+      assert groups(model.labels) == [[6, 7, 8, 11], [9, 10], [12, 13, 14, 15, 16, 17]]
+    end
+
+    # Reference: sklearn.cluster.HDBSCAN(min_cluster_size=2, min_samples=2,
+    # allow_single_cluster=True, cluster_selection_epsilon=5.0).fit(x). The outlier leaves the
+    # root at a distance below the threshold, so it is kept too.
+    test "with allow_single_cluster merges into the root" do
+      model =
+        HDBSCAN.fit(line(),
+          min_cluster_size: 2,
+          min_samples: 2,
+          allow_single_cluster: true,
+          cluster_selection_epsilon: 5.0
+        )
+
+      assert model.labels == Nx.tensor([0, 0, 0, 0, 0, 0, 0, 0], type: :s32)
+
+      assert_all_close(
+        model.probabilities,
+        Nx.tensor([0.5588235294117646, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], type: :f64)
+      )
+    end
+
+    # Reference: sklearn.cluster.HDBSCAN(min_cluster_size=2, min_samples=2,
+    # allow_single_cluster=True, cluster_selection_epsilon=0.8).fit(x). The root is selected
+    # as without the threshold, but only the points that leave it within the threshold stay.
+    test "a selected root keeps only the points within the threshold" do
+      model =
+        HDBSCAN.fit(line(),
+          min_cluster_size: 2,
+          min_samples: 2,
+          allow_single_cluster: true,
+          cluster_selection_epsilon: 0.8
+        )
+
+      assert model.labels == Nx.tensor([-1, -1, -1, 0, 0, -1, -1, -1], type: :s32)
+
+      assert_all_close(
+        model.probabilities,
+        Nx.tensor([0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0], type: :f64)
+      )
+    end
+
+    test "works with jit_apply" do
+      opts = [min_cluster_size: 2, min_samples: 2, cluster_selection_epsilon: 0.8]
+      jitted = Nx.Defn.jit_apply(&HDBSCAN.fit(&1, opts), [blobs()])
+      direct = HDBSCAN.fit(blobs(), opts)
+
+      assert jitted.labels == direct.labels
+      assert_all_close(jitted.probabilities, direct.probabilities, atol: 0.0, rtol: 0.0)
+    end
+  end
+
   describe "errors" do
     test "x must be rank 2" do
       assert_raise ArgumentError,
@@ -700,6 +872,12 @@ defmodule Scholar.Cluster.HDBSCANTest do
       assert_raise ArgumentError,
                    "expected :min_samples to be at most the number of samples (18), got: 19",
                    fn -> HDBSCAN.fit(blobs(), min_cluster_size: 3, min_samples: 19) end
+    end
+
+    test "cluster_selection_epsilon may not be negative" do
+      assert_raise NimbleOptions.ValidationError,
+                   "invalid value for :cluster_selection_epsilon option: expected a non-negative number, got: -1.0",
+                   fn -> HDBSCAN.fit(blobs(), cluster_selection_epsilon: -1.0) end
     end
   end
 end
